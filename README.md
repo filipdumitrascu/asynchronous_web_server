@@ -31,6 +31,10 @@ over **non-blocking sockets**.
   `eventfd` that epoll watches, and the data is then streamed over the non-blocking socket.
 - **Responses:** `200 OK` with `Content-Length` for existing files, `404 Not Found` otherwise,
   and `Connection: close` after each transfer.
+- **Robustness:** a connection is freed in exactly one place, after its last use, so clients
+  that disconnect at any point (before sending a request, mid-transfer) cannot crash the server.
+  Every socket operation resumes after `EAGAIN` instead of blocking, and paths containing `..`
+  are rejected, so nothing outside `static/` and `dynamic/` is ever served.
 
 ## Build and run
 

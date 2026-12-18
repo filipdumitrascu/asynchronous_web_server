@@ -16,6 +16,8 @@
 #include <sys/eventfd.h>
 #include <libaio.h>
 #include <errno.h>
+#include <signal.h>
+#include <stdint.h>
 
 #include "aws.h"
 #include "utils/util.h"
@@ -23,17 +25,44 @@
 #include "utils/sock_util.h"
 #include "utils/w_epoll.h"
 
+/*
+ * Pending-connection queue for listen(). The starter value (5) makes the
+ * kernel drop SYNs as soon as ~100 clients connect at once, and those
+ * clients then wait for TCP retransmits (1 s, 3 s, 7 s...).
+ */
+#define AWS_LISTEN_BACKLOG	1024
+
 /* server socket file descriptor */
 static int listenfd;
 
 /* epoll file descriptor */
 static int epollfd;
 
-static io_context_t ctx;
+/*
+ * Every connection is registered in epoll twice: its socket (data.ptr = conn)
+ * and, while it serves a dynamic file, its eventfd (data.ptr = conn | AIO_TAG).
+ * malloc returns aligned memory, so bit 0 of a real pointer is always 0.
+ */
+#define AIO_TAG		((uintptr_t)1)
+
+static void *aio_tag(struct connection *conn)
+{
+	return (void *)((uintptr_t)conn | AIO_TAG);
+}
+
+/* Results of the non-blocking send helpers. */
+enum io_result {
+	IO_DONE,	/* everything was sent */
+	IO_AGAIN,	/* the socket is full, wait for the next EPOLLOUT */
+	IO_ERROR	/* the peer is gone or the call failed */
+};
 
 static int aws_on_path_cb(http_parser *p, const char *buf, size_t len)
 {
 	struct connection *conn = (struct connection *)p->data;
+
+	if (len >= sizeof(conn->request_path))
+		return -1;
 
 	memcpy(conn->request_path, buf, len);
 	conn->request_path[len] = '\0';
@@ -44,117 +73,92 @@ static int aws_on_path_cb(http_parser *p, const char *buf, size_t len)
 
 static void connection_prepare_send_reply_header(struct connection *conn)
 {
-	/**
-	 * Prepare the 200 header.
-	 */
-	sprintf(conn->send_buffer,
-				"HTTP/1.1 200 OK\r\n"
-				"Content-Length: %ld\r\n"
-				"Connection: close\r\n"
-				"Content-Type: text/html\r\n\r\n", conn->file_size);
+	snprintf(conn->send_buffer, sizeof(conn->send_buffer),
+		 "HTTP/1.1 200 OK\r\n"
+		 "Content-Length: %zu\r\n"
+		 "Connection: close\r\n"
+		 "Content-Type: text/html\r\n\r\n", conn->file_size);
 
 	conn->send_len = strlen(conn->send_buffer);
+	conn->send_pos = 0;
 }
 
 static void connection_prepare_send_404(struct connection *conn)
 {
-	/**
-	 * Prepare the 404 header.
-	 */
-	sprintf(conn->send_buffer,
-				"HTTP/1.1 404 Not Found\r\n"
-				"Content-Length: 0\r\n"
-				"Connection: close\r\n\r\n");
+	snprintf(conn->send_buffer, sizeof(conn->send_buffer),
+		 "HTTP/1.1 404 Not Found\r\n"
+		 "Content-Length: 0\r\n"
+		 "Connection: close\r\n\r\n");
 
 	conn->send_len = strlen(conn->send_buffer);
+	conn->send_pos = 0;
 }
 
 static enum resource_type connection_get_resource_type(struct connection *conn)
 {
-	/**
-	 * Check if the resource is static or dynamic.
-	 */
-	if (strstr(conn->request_path, "static") != NULL) {
+	/* The path must start with the folder, not just contain its name. */
+	if (strncmp(conn->request_path, "/" AWS_REL_STATIC_FOLDER,
+		    strlen("/" AWS_REL_STATIC_FOLDER)) == 0)
 		conn->res_type = RESOURCE_TYPE_STATIC;
-		return RESOURCE_TYPE_STATIC;
-	}
-
-	if (strstr(conn->request_path, "dynamic") != NULL) {
+	else if (strncmp(conn->request_path, "/" AWS_REL_DYNAMIC_FOLDER,
+			 strlen("/" AWS_REL_DYNAMIC_FOLDER)) == 0)
 		conn->res_type = RESOURCE_TYPE_DYNAMIC;
-		return RESOURCE_TYPE_DYNAMIC;
-	}
-	return RESOURCE_TYPE_NONE;
+	else
+		conn->res_type = RESOURCE_TYPE_NONE;
+
+	return conn->res_type;
 }
 
+/* Stop watching the socket (used while an async read is in flight). */
+static int epoll_mute_ptr(int fd, void *ptr)
+{
+	struct epoll_event ev;
+
+	ev.events = 0;
+	ev.data.ptr = ptr;
+
+	return epoll_ctl(epollfd, EPOLL_CTL_MOD, fd, &ev);
+}
 
 struct connection *connection_create(int sockfd)
 {
-	/**
-	 * Create a new connection.
-	 */
-	struct connection *conn = malloc(sizeof(struct connection));
+	struct connection *conn = calloc(1, sizeof(struct connection));
 
-	DIE(!conn, "malloc failed\n");
+	DIE(!conn, "calloc failed\n");
 
 	conn->fd = -1;
-	memset(conn->filename, 0, BUFSIZ);
-
 	conn->eventfd = -1;
 	conn->sockfd = sockfd;
-
-	io_queue_init(1, &conn->ctx);
-	memset(&conn->iocb, 0, sizeof(struct iocb));
+	conn->ctx = 0;
 	conn->piocb[0] = &conn->iocb;
-	conn->file_size = 0;
-
-	memset(conn->recv_buffer, 0, BUFSIZ);
-	conn->recv_len = 0;
-
-	memset(conn->send_buffer, 0, BUFSIZ);
-	conn->send_len = 0;
-	conn->send_pos = 0;
-	conn->file_pos = 0;
-	conn->async_read_len = 0;
-
-	conn->have_path = 0;
-	memset(conn->request_path, 0, BUFSIZ);
 	conn->res_type = RESOURCE_TYPE_NONE;
 	conn->state = STATE_INITIAL;
 
 	return conn;
 }
 
-void connection_start_async_io(struct connection *conn)
-{
-	/**
-	 * Assigns the iocb in the array of iocbs and submits the request.
-	 * The eventfd is used to signal the completion of the request.
-	 */
-	conn->piocb[0] = &conn->iocb;
-
-	io_set_eventfd(conn->piocb[0], conn->eventfd);
-
-	int ret = io_submit(conn->ctx, 1, conn->piocb);
-
-	DIE(ret != 1, "io_submit failed\n");
-}
-
+/*
+ * The only place where a connection is freed. Callers mark a connection as
+ * STATE_CONNECTION_CLOSED and handle_client() / handle_aio_event() call this
+ * as their last action, so nothing touches 'conn' afterwards.
+ */
 void connection_remove(struct connection *conn)
 {
-	/**
-	 * Remove the connection from the epoll and close the socket.
-	 */
-	int ret = w_epoll_remove_ptr(epollfd, conn->sockfd, conn);
+	if (w_epoll_remove_ptr(epollfd, conn->sockfd, conn) < 0)
+		ERR("w_epoll_remove_ptr socket");
+	close(conn->sockfd);
 
-	DIE(ret < 0, "w_epoll_remove_ptr failed\n");
+	if (conn->eventfd >= 0) {
+		w_epoll_remove_ptr(epollfd, conn->eventfd, aio_tag(conn));
+		close(conn->eventfd);
+	}
 
-	ret = close(conn->sockfd);
+	/* io_destroy waits for an in-flight read that still points into 'conn'. */
+	if (conn->ctx)
+		io_destroy(conn->ctx);
 
-	DIE(ret < 0, "close failed\n");
-
-	ret = close(conn->fd);
-
-	DIE(ret < 0, "close failed\n");
+	if (conn->fd >= 0)
+		close(conn->fd);
 
 	free(conn);
 
@@ -163,136 +167,91 @@ void connection_remove(struct connection *conn)
 
 void handle_new_connection(void)
 {
-	socklen_t addrlen = sizeof(struct sockaddr_in);
 	struct sockaddr_in addr;
-
-	/**
-	 * Accept a new connection and add it to the epoll.
-	 */
+	socklen_t addrlen = sizeof(addr);
 	int sockfd = accept(listenfd, (SSA *) &addr, &addrlen);
 
-	DIE(sockfd < 0, "accept failed\n");
+	if (sockfd < 0) {
+		/* EAGAIN, ECONNABORTED, EMFILE...: the server keeps running. */
+		ERR("accept");
+		return;
+	}
 
-	/**
-	 * Set the socket to non-blocking.
-	 */
-	fcntl(sockfd, F_SETFL, fcntl(sockfd, F_GETFL) | O_NONBLOCK);
+	int flags = fcntl(sockfd, F_GETFL);
+
+	if (flags < 0 || fcntl(sockfd, F_SETFL, flags | O_NONBLOCK) < 0) {
+		ERR("fcntl");
+		close(sockfd);
+		return;
+	}
 
 	struct connection *conn = connection_create(sockfd);
 
-	/**
-	 * Add the connection to the epoll.
-	 */
-	int ret = w_epoll_add_ptr_in(epollfd, sockfd, conn);
+	if (w_epoll_add_ptr_in(epollfd, sockfd, conn) < 0) {
+		ERR("w_epoll_add_ptr_in");
+		close(sockfd);
+		free(conn);
+		return;
+	}
 
-	DIE(ret < 0, "w_epoll_add_in failed\n");
+	dlog(LOG_DEBUG, "New connection on socket %d\n", sockfd);
 }
 
+/* Reads whatever is available without blocking. */
 void receive_data(struct connection *conn)
 {
-	ssize_t bytes_received = 0;
+	size_t room = sizeof(conn->recv_buffer) - 1;
 
-	/**
-	 * Receive the data from the socket.
-	 */
-	do {
-		bytes_received = recv(conn->sockfd, conn->recv_buffer + conn->recv_len, BUFSIZ, 0);
+	while (conn->recv_len < room) {
+		ssize_t n = recv(conn->sockfd, conn->recv_buffer + conn->recv_len,
+				 room - conn->recv_len, 0);
 
-		if (!(bytes_received == -1 && conn->recv_len > 0))
-			conn->recv_len += bytes_received;
+		if (n > 0) {
+			conn->recv_len += n;
+			continue;
+		}
 
-		dlog(LOG_DEBUG, "Read %lu bytes\n", bytes_received);
-	} while (bytes_received > 0);
+		if (n < 0 && errno == EINTR)
+			continue;
 
-	/**
-	 * Check if the connection was closed or there was an error.
-	 */
-	if (conn->recv_len < 0) {
-		dlog(LOG_DEBUG, "Error in communication\n");
-		connection_remove(conn);
+		if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK))
+			break;
+
+		/* n == 0 (peer closed) or a real error */
+		if (n == 0 && conn->recv_len > 0)
+			break;	/* half-closed after sending the request: still answer */
+
+		dlog(LOG_DEBUG, "Peer closed or recv failed\n");
+		conn->state = STATE_CONNECTION_CLOSED;
 		return;
 	}
 
-	/**
-	 * Check if the connection was closed.
-	 */
-	if (conn->recv_len == 0) {
-		dlog(LOG_DEBUG, "Connection closed\n");
-		connection_remove(conn);
-		return;
-	}
-
-	dlog(LOG_DEBUG, "Received %s with len %lu\n", conn->recv_buffer, conn->recv_len);
+	conn->recv_buffer[conn->recv_len] = '\0';
+	conn->state = STATE_RECEIVING_DATA;
 }
 
 int connection_open_file(struct connection *conn)
 {
-	/**
-	 * Open the file.
-	 */
-	conn->fd = open(conn->filename, O_RDONLY);
+	struct stat st;
 
-	if (conn->fd == -1) {
-		dlog(LOG_DEBUG, "Failed to open file %s\n", conn->filename);
-		connection_prepare_send_404(conn);
+	conn->fd = open(conn->filename, O_RDONLY);
+	if (conn->fd < 0) {
+		dlog(LOG_DEBUG, "Cannot open %s\n", conn->filename);
 		return -1;
 	}
 
-	dlog(LOG_DEBUG, "File opened successfully: %s\n", conn->filename);
-
-	struct stat st;
-	int ret = fstat(conn->fd, &st);
-
-	DIE(ret < 0, "fstat failed\n");
+	if (fstat(conn->fd, &st) < 0 || !S_ISREG(st.st_mode)) {
+		close(conn->fd);
+		conn->fd = -1;
+		return -1;
+	}
 
 	conn->file_size = st.st_size;
+	conn->file_pos = 0;
+	conn->async_read_len = 0;
 	connection_prepare_send_reply_header(conn);
 
-	dlog(LOG_DEBUG, "Read from path %s the message %s\n", conn->request_path,
-		conn->send_buffer);
-
 	return 0;
-}
-
-void connection_complete_async_io(struct connection *conn)
-{
-	conn->eventfd = eventfd(0, EFD_NONBLOCK);
-	DIE(conn->eventfd < 0, "eventfd failed\n");
-
-	int ret = w_epoll_add_ptr_in(epollfd, conn->eventfd, conn);
-
-	DIE(ret < 0, "w_epoll_add_ptr_in failed\n");
-
-	struct io_event *event = malloc(sizeof(struct io_event));
-
-	dlog(LOG_DEBUG, "File size %ld\n", conn->file_size);
-	while (conn->async_read_len < conn->file_size) {
-		/**
-		 * Read from the file and write to the socket.
-		 */
-		io_prep_pread(&conn->iocb, conn->fd, conn->send_buffer, BUFSIZ, conn->async_read_len);
-
-		connection_start_async_io(conn);
-
-		ret = io_getevents(conn->ctx, 1, 1, event, NULL);
-		DIE(ret < 0, "io_getevents failed\n");
-
-		io_prep_pwrite(&conn->iocb, conn->sockfd, conn->send_buffer, event->res, 0);
-
-		connection_start_async_io(conn);
-
-		ret = io_getevents(conn->ctx, 1, 1, event, NULL);
-		DIE(ret < 0, "io_getevents failed\n");
-
-		conn->async_read_len += event->res;
-	}
-	dlog(LOG_DEBUG, "Total transfered %ld\n", conn->async_read_len);
-
-	ret = w_epoll_remove_ptr(epollfd, conn->eventfd, conn);
-	DIE(ret < 0, "w_epoll_add_ptr_in failed\n");
-
-	free(event);
-	close(conn->eventfd);
 }
 
 int parse_header(struct connection *conn)
@@ -310,247 +269,320 @@ int parse_header(struct connection *conn)
 		.on_message_complete = 0
 	};
 
-	/**
-	 * Parse the header and get the path.
-	 */
 	http_parser_init(&conn->request_parser, HTTP_REQUEST);
 	conn->request_parser.data = conn;
 
-	size_t parsed_bytes = http_parser_execute(&conn->request_parser, &settings_on_path, conn->recv_buffer,
-											  conn->recv_len);
+	size_t parsed = http_parser_execute(&conn->request_parser, &settings_on_path,
+					    conn->recv_buffer, conn->recv_len);
 
-	if (conn->have_path == 0) {
-		dlog(LOG_DEBUG, "No header\n");
+	/* This parser version signals errors by stopping early. */
+	if (parsed != conn->recv_len || !conn->have_path)
 		return -1;
-	}
 
-	dlog(LOG_DEBUG, "Parsed HTTP request %lu bytes:\n%s\n", parsed_bytes, conn->request_path);
+	if (connection_get_resource_type(conn) == RESOURCE_TYPE_NONE)
+		return -1;
 
-	sprintf(conn->filename, "%s%s", AWS_DOCUMENT_ROOT, conn->request_path + 1);
+	/* No way out of the document root. */
+	if (strstr(conn->request_path, "..") != NULL)
+		return -1;
+
+	int n = snprintf(conn->filename, sizeof(conn->filename), "%s%s",
+			 AWS_DOCUMENT_ROOT, conn->request_path + 1);
+
+	if (n < 0 || (size_t)n >= sizeof(conn->filename))
+		return -1;
+
+	dlog(LOG_DEBUG, "Request for %s\n", conn->filename);
 
 	return 0;
 }
 
+/* Sends send_buffer[send_pos, send_len) without blocking. */
+static enum io_result connection_send_data(struct connection *conn)
+{
+	while (conn->send_pos < conn->send_len) {
+		ssize_t n = send(conn->sockfd, conn->send_buffer + conn->send_pos,
+				 conn->send_len - conn->send_pos, MSG_NOSIGNAL);
+
+		if (n > 0) {
+			conn->send_pos += n;
+			continue;
+		}
+
+		if (n < 0 && errno == EINTR)
+			continue;
+
+		if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK))
+			return IO_AGAIN;
+
+		return IO_ERROR;
+	}
+
+	return IO_DONE;
+}
+
+/* Zero-copy transfer of a static file, resumable after EAGAIN. */
 enum connection_state connection_send_static(struct connection *conn)
 {
-	ssize_t bytes_sendfile, total_sent = 0;
+	while (conn->file_pos < conn->file_size) {
+		off_t offset = conn->file_pos;
+		ssize_t n = sendfile(conn->sockfd, conn->fd, &offset,
+				     conn->file_size - conn->file_pos);
 
-	/**
-	 * Send the file to the socket.
-	 */
-	do {
-		bytes_sendfile = sendfile(conn->sockfd, conn->fd, NULL, BUFSIZ);
-		DIE(bytes_sendfile < 0, "sendfile failed\n");
+		if (n > 0) {
+			conn->file_pos = offset;
+			continue;
+		}
 
-		dlog(LOG_DEBUG, "Sendfile sent %lu bytes\n", bytes_sendfile);
+		if (n < 0 && errno == EINTR)
+			continue;
 
-		total_sent += bytes_sendfile;
-	} while (bytes_sendfile > 0);
+		if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK))
+			return STATE_SENDING_DATA;	/* resume on the next EPOLLOUT */
 
+		return STATE_CONNECTION_CLOSED;		/* error, or the file shrank */
+	}
 
-	dlog(LOG_DEBUG, "Total sendfile %ld\n", total_sent);
-
-	return 0;
+	return STATE_DATA_SENT;
 }
 
-int connection_send_data(struct connection *conn)
+/*
+ * Submits an asynchronous read of the next chunk. The socket is muted until
+ * the eventfd signals completion, so the event loop keeps serving others.
+ */
+void connection_start_async_io(struct connection *conn)
 {
-	ssize_t bytes_send = 0;
-
-	/**
-	 * Send the header to the socket.
-	 */
-	do {
-		bytes_send = send(conn->sockfd, conn->send_buffer + conn->send_pos, conn->send_len - conn->send_pos, 0);
-
-		if (!(bytes_send == -1 && conn->send_pos > 0))
-			conn->send_pos += bytes_send;
-
-		dlog(LOG_DEBUG, "Sent %lu bytes\n", bytes_send);
-	} while (bytes_send > 0);
-
-	/**
-	 * Check if the connection was closed or there was an error.
-	 */
-	if (conn->send_pos < 0) {
-		dlog(LOG_DEBUG, "Error in communication\n");
-		connection_remove(conn);
-		return -1;
+	if (!conn->ctx && io_setup(1, &conn->ctx) < 0) {
+		ERR("io_setup");
+		conn->ctx = 0;
+		conn->state = STATE_CONNECTION_CLOSED;
+		return;
 	}
 
-	if (conn->send_pos == 0) {
-		dlog(LOG_DEBUG, "Connection closed\n");
-		connection_remove(conn);
-		return -1;
+	if (conn->eventfd < 0) {
+		conn->eventfd = eventfd(0, EFD_NONBLOCK);
+		if (conn->eventfd < 0 ||
+		    w_epoll_add_ptr_in(epollfd, conn->eventfd, aio_tag(conn)) < 0) {
+			ERR("eventfd");
+			if (conn->eventfd >= 0)
+				close(conn->eventfd);
+			conn->eventfd = -1;
+			conn->state = STATE_CONNECTION_CLOSED;
+			return;
+		}
 	}
 
-	dlog(LOG_DEBUG, "Total sent %lu bytes out of %lu\n", conn->send_pos, conn->send_len);
+	size_t left = conn->file_size - conn->async_read_len;
+	size_t chunk = left < sizeof(conn->send_buffer) ? left : sizeof(conn->send_buffer);
+
+	io_prep_pread(&conn->iocb, conn->fd, conn->send_buffer, chunk,
+		      conn->async_read_len);
+	io_set_eventfd(&conn->iocb, conn->eventfd);
+	conn->piocb[0] = &conn->iocb;
+
+	if (io_submit(conn->ctx, 1, conn->piocb) != 1 ||
+	    epoll_mute_ptr(conn->sockfd, conn) < 0) {
+		ERR("io_submit");
+		conn->state = STATE_CONNECTION_CLOSED;
+		return;
+	}
+
+	conn->state = STATE_ASYNC_ONGOING;
+}
+
+/* Called when the eventfd fires: collect the read and send it. */
+void connection_complete_async_io(struct connection *conn)
+{
+	struct io_event event;
+	struct timespec no_wait = { 0, 0 };
+	uint64_t completions;
+
+	if (read(conn->eventfd, &completions, sizeof(completions)) < 0 &&
+	    errno != EAGAIN)
+		ERR("read eventfd");
+
+	int ret = io_getevents(conn->ctx, 0, 1, &event, &no_wait);
+
+	if (ret == 0)
+		return;		/* spurious wake-up, the read is still in flight */
+
+	if (ret < 0 || (long)event.res <= 0) {
+		conn->state = STATE_CONNECTION_CLOSED;
+		return;
+	}
+
+	conn->send_len = event.res;
+	conn->send_pos = 0;
+	conn->async_read_len += event.res;
+
+	if (w_epoll_update_ptr_out(epollfd, conn->sockfd, conn) < 0) {
+		conn->state = STATE_CONNECTION_CLOSED;
+		return;
+	}
+
+	conn->state = STATE_SENDING_DATA;
+}
+
+/* Sends the chunk read asynchronously, then asks for the next one. */
+int connection_send_dynamic(struct connection *conn)
+{
+	switch (connection_send_data(conn)) {
+	case IO_AGAIN:
+		return 0;
+	case IO_ERROR:
+		conn->state = STATE_CONNECTION_CLOSED;
+		return -1;
+	case IO_DONE:
+		break;
+	}
+
+	if (conn->async_read_len >= conn->file_size)
+		conn->state = STATE_DATA_SENT;
+	else
+		connection_start_async_io(conn);
 
 	return 0;
 }
-
 
 void handle_input(struct connection *conn)
 {
-	/**
-	 * The state machine handles the input based on the connection state.
-	 */
-	while (1)
-		switch (conn->state) {
-		case STATE_INITIAL:
-			dlog(LOG_DEBUG, "Receiving data\n");
-			receive_data(conn);
-			conn->state = STATE_RECEIVING_DATA;
-			break;
+	if (conn->state != STATE_INITIAL && conn->state != STATE_RECEIVING_DATA)
+		return;
 
-		case STATE_RECEIVING_DATA:
-			if (parse_header(conn) == -1) {
-				dlog(LOG_DEBUG, "Invalid path for the header\n");
-				conn->state = STATE_SENDING_404;
-				break;
-			}
+	receive_data(conn);
+	if (conn->state == STATE_CONNECTION_CLOSED)
+		return;
 
-			conn->state = STATE_REQUEST_RECEIVED;
+	int full_buffer = conn->recv_len >= sizeof(conn->recv_buffer) - 1;
 
-			break;
+	if (!strstr(conn->recv_buffer, "\r\n\r\n") && !full_buffer)
+		return;		/* incomplete request: wait for more data */
 
-		case STATE_REQUEST_RECEIVED:
-			if (connection_open_file(conn) == 0) {
-				conn->state = STATE_SENDING_HEADER;
-				break;
-			}
+	conn->state = STATE_REQUEST_RECEIVED;
 
-			conn->state = STATE_SENDING_404;
+	if (!full_buffer && parse_header(conn) == 0 && connection_open_file(conn) == 0) {
+		conn->state = STATE_SENDING_HEADER;
+	} else {
+		connection_prepare_send_404(conn);
+		conn->state = STATE_SENDING_404;
+	}
 
-			break;
-
-		default:
-			return;
-		}
+	if (w_epoll_update_ptr_out(epollfd, conn->sockfd, conn) < 0)
+		conn->state = STATE_CONNECTION_CLOSED;
 }
 
 void handle_output(struct connection *conn)
 {
-	/**
-	 * The state machine handles the output based on the connection state.
-	 */
-	while (1)
+	enum io_result r;
+
+	while (1) {
 		switch (conn->state) {
 		case STATE_SENDING_404:
-			connection_send_data(conn);
-			conn->state = STATE_404_SENT;
+			r = connection_send_data(conn);
+			if (r == IO_AGAIN)
+				return;
+			conn->state = (r == IO_DONE) ? STATE_404_SENT : STATE_CONNECTION_CLOSED;
 			break;
 
 		case STATE_SENDING_HEADER:
-			if (connection_get_resource_type(conn) == RESOURCE_TYPE_NONE) {
-				conn->state = STATE_SENDING_404;
-				break;
-			}
+			r = connection_send_data(conn);
+			if (r == IO_AGAIN)
+				return;
+			conn->state = (r == IO_DONE) ? STATE_HEADER_SENT : STATE_CONNECTION_CLOSED;
+			break;
 
-			connection_send_data(conn);
-			conn->state = STATE_HEADER_SENT;
-
-			if (connection_get_resource_type(conn) == RESOURCE_TYPE_STATIC) {
+		case STATE_HEADER_SENT:
+			if (conn->file_size == 0)
+				conn->state = STATE_DATA_SENT;
+			else if (conn->res_type == RESOURCE_TYPE_STATIC)
 				conn->state = STATE_SENDING_DATA;
-				break;
-			}
-
-			conn->state = STATE_ASYNC_ONGOING;
-
+			else
+				connection_start_async_io(conn);
 			break;
 
 		case STATE_SENDING_DATA:
-			connection_send_static(conn);
-
-			conn->state = STATE_DATA_SENT;
-			break;
-
-		case STATE_ASYNC_ONGOING:
-			connection_complete_async_io(conn);
-
-			conn->state = STATE_DATA_SENT;
+			if (conn->res_type == RESOURCE_TYPE_STATIC) {
+				conn->state = connection_send_static(conn);
+				if (conn->state == STATE_SENDING_DATA)
+					return;
+			} else {
+				connection_send_dynamic(conn);
+				if (conn->state == STATE_SENDING_DATA)
+					return;
+			}
 			break;
 
 		case STATE_404_SENT:
-		case STATE_HEADER_SENT:
 		case STATE_DATA_SENT:
-			connection_remove(conn);
+			/* "Connection: close": the response is complete */
 			conn->state = STATE_CONNECTION_CLOSED;
-			break;
-
-		case STATE_CONNECTION_CLOSED:
-			conn->state = STATE_NO_STATE;
+			return;
 
 		default:
+			/* STATE_ASYNC_ONGOING waits for the eventfd; CLOSED is handled by the caller */
 			return;
 		}
+	}
 }
 
 void handle_client(uint32_t event, struct connection *conn)
 {
-	/**
-	 * Handle the client based on the input/output event.
-	 */
-	if (event & EPOLLIN) {
-		dlog(LOG_DEBUG, "New message\n");
+	if (event & (EPOLLERR | EPOLLHUP))
+		conn->state = STATE_CONNECTION_CLOSED;
+	else if (event & EPOLLIN)
 		handle_input(conn);
-
-		int ret = w_epoll_update_ptr_out(epollfd, conn->sockfd, conn);
-
-		DIE(ret < 0, "w_epoll_update_ptr_out failed\n");
-
-	} else if (event & EPOLLOUT) {
-		dlog(LOG_DEBUG, "Ready to send message\n");
+	else if (event & EPOLLOUT)
 		handle_output(conn);
-	}
+
+	/* Last use of 'conn' in this event. */
+	if (conn->state == STATE_CONNECTION_CLOSED)
+		connection_remove(conn);
+}
+
+static void handle_aio_event(struct connection *conn)
+{
+	if (conn->state == STATE_ASYNC_ONGOING)
+		connection_complete_async_io(conn);
+
+	if (conn->state == STATE_CONNECTION_CLOSED)
+		connection_remove(conn);
 }
 
 int main(void)
 {
-	int ret = io_setup(1, &ctx);
+	/* A client that disconnects mid-transfer must not kill the server. */
+	signal(SIGPIPE, SIG_IGN);
 
-	DIE(ret < 0, "io_setup failed\n");
-
-	/**
-	 * Initialize multiplexing and create the server socket.
-	 */
 	epollfd = w_epoll_create();
 	DIE(epollfd < 0, "create epoll failed\n");
 
-	listenfd = tcp_create_listener(AWS_LISTEN_PORT, DEFAULT_LISTEN_BACKLOG);
+	listenfd = tcp_create_listener(AWS_LISTEN_PORT, AWS_LISTEN_BACKLOG);
 	DIE(listenfd < 0, "tcp_create_listener failed\n");
 
-	/**
-	 * Add the server socket to the epoll.
-	 */
-	ret = w_epoll_add_fd_in(epollfd, listenfd);
+	/* The listener is the only entry with a NULL pointer. */
+	int ret = w_epoll_add_ptr_in(epollfd, listenfd, NULL);
 
-	DIE(ret < 0, "w_epoll_add_fd_in failed\n");
+	DIE(ret < 0, "w_epoll_add_ptr_in failed\n");
 
 	dlog(LOG_DEBUG, "Server waiting for connections on port %d\n", AWS_LISTEN_PORT);
 
 	while (1) {
 		struct epoll_event rev;
 
-		/**
-		 * Wait for an event on the epoll.
-		 */
 		ret = w_epoll_wait_infinite(epollfd, &rev);
+		if (ret < 0 && errno == EINTR)
+			continue;
 		DIE(ret < 0, "w_epoll_wait_infinite failed\n");
 
-		dlog(LOG_DEBUG, "Found something on fd %u\n", rev.data.fd);
-
-		if (rev.data.fd == listenfd) {
-			dlog(LOG_DEBUG, "New connection\n");
+		if (rev.data.ptr == NULL) {
 			if (rev.events & EPOLLIN)
 				handle_new_connection();
-
+		} else if ((uintptr_t)rev.data.ptr & AIO_TAG) {
+			handle_aio_event((struct connection *)((uintptr_t)rev.data.ptr & ~AIO_TAG));
 		} else {
 			handle_client(rev.events, rev.data.ptr);
 		}
 	}
-
-	io_destroy(ctx);
 
 	return 0;
 }
